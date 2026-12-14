@@ -19,6 +19,20 @@ Cada migración es idempotente (se puede re-ejecutar) y trae su reversa comentad
 **Aplica las migraciones ANTES de desplegar el código**: la app nueva lee las vistas
 `subscription_class_balance` y `subscription_history`, que no existen hasta la migración 05.
 
+## Aplicar la migración de 2026-12-10 (reservas de último minuto)
+
+1. `diagnostics/09_bookings_triggers.sql` — solo lectura. Lista los triggers de `bookings`/`time_blocks`
+   (incluido el webhook pg_net a n8n), las políticas de `bookings` y las precondiciones. Toda la
+   sección `5_precondiciones` debe decir OK.
+2. `migrations/2026-12-10_01_last_minute_bookings.sql`
+3. Desplegar el código. (Al revés también funciona: la app vieja sigue exigiendo 12 h, solo que no
+   ofrece los cupos de último minuto.)
+
+Regla: se reserva con 12 h o más de anticipación, o entre 2 y 12 h si el bloque ya tiene entre 1 y
+`max_capacity − 1` reservas confirmadas. La valida `book_time_block` con la fila del bloque bloqueada;
+`src/lib/booking-rules.ts` tiene la misma regla para la UI. La cancelación sigue igual (sin costo con
+4 h o más). Los clientes ya no pueden insertar en `bookings` directamente: solo vía la RPC.
+
 ## Cómo se calcula el saldo de clases
 
 `subscriptions.classes_remaining` quedó **congelado como legado** (nadie lo escribe ni lo lee).

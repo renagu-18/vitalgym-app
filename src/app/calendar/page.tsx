@@ -5,7 +5,7 @@ import MonthCalendar from '@/components/calendar/MonthCalendar'
 export default async function CalendarPage({
   searchParams,
 }: {
-  searchParams: Promise<{ month?: string }>
+  searchParams: Promise<{ month?: string; day?: string; block?: string }>
 }) {
   const params = await searchParams
 
@@ -21,8 +21,12 @@ export default async function CalendarPage({
   let year = nowSantiago.getFullYear()
   let month = nowSantiago.getMonth()
 
-  if (params.month && /^\d{4}-\d{2}$/.test(params.month)) {
-    const [y, m] = params.month.split('-').map(Number)
+  // ?day=YYYY-MM-DD (desde el banner del dashboard) también fija el mes.
+  const initialDay = params.day && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : null
+  const monthParam = params.month ?? initialDay?.slice(0, 7)
+
+  if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+    const [y, m] = monthParam.split('-').map(Number)
     if (y >= 2025 && y <= 2028 && m >= 1 && m <= 12) {
       year = y
       month = m - 1
@@ -72,6 +76,8 @@ export default async function CalendarPage({
       todayKey={todayKey}
       serverNow={new Date().toISOString()}
       classesRemaining={sub?.available ?? 0}
+      initialDay={initialDay}
+      initialBlockId={params.block ?? null}
     />
   )
 }

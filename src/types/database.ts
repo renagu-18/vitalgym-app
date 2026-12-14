@@ -557,6 +557,11 @@ export type Database = {
         Args: { p_time_block_id: string }
         Returns: string
       }
+      /** Regla de reserva: regular | last_minute | started | too_soon | empty | full (ver src/lib/booking-rules.ts) */
+      booking_window: {
+        Args: { p_start_time: string; p_current_count: number; p_max_capacity: number; p_now?: string }
+        Returns: string
+      }
       accept_rules: {
         Args: { p_version: number }
         Returns: string

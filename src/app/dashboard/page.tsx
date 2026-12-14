@@ -4,6 +4,12 @@ import Link from 'next/link'
 import RulesCard from '@/components/rules/RulesCard'
 import RulesAcceptance from '@/components/rules/RulesAcceptance'
 import { needsRulesAcceptance } from '@/lib/rules'
+import LastMinuteBanner from '@/components/dashboard/LastMinuteBanner'
+import { getBookingWindow, LAST_MINUTE_MIN_HOURS, REGULAR_MIN_HOURS } from '@/lib/booking-rules'
+
+const TZ = 'America/Santiago'
+const HOUR_MS = 3_600_000
+const santiagoDay = (d: Date) => d.toLocaleDateString('en-CA', { timeZone: TZ })
 
 export default async function DashboardPage() {
   const supabase = await createClient()
@@ -12,8 +18,11 @@ export default async function DashboardPage() {
   const now = new Date()
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
   const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59).toISOString()
+  const todayKey = santiagoDay(now)
 
-  const [profileRes, rulesRes, subscriptionRes, nextBookingRes, monthlyBookingsRes] = await Promise.all([
+  const [
+    profileRes, rulesRes, subscriptionRes, nextBookingRes, monthlyBookingsRes, todayBookingsRes, lastMinuteRes,
+  ] = await Promise.all([
     supabase.from('profiles').select('full_name').eq('id', user!.id).single(),
     // Consulta aparte: si la migración del reglamento aún no está aplicada, solo se omite el aviso.
     supabase.from('profiles').select('rules_accepted_version').eq('id', user!.id).maybeSingle(),
@@ -42,6 +51,22 @@ export default async function DashboardPage() {
       .eq('status', 'approved')
       .gte('time_blocks.start_time', startOfMonth)
       .lte('time_blocks.start_time', endOfMonth),
+    // Banner de último minuto: reservas vivas en ±24 h (se filtra "hoy" en Santiago más abajo)…
+    supabase
+      .from('bookings')
+      .select('id, time_blocks!inner(start_time)')
+      .eq('client_id', user!.id)
+      .in('status', ['pending', 'approved', 'completed', 'no_show'])
+      .gte('time_blocks.start_time', new Date(now.getTime() - 24 * HOUR_MS).toISOString())
+      .lte('time_blocks.start_time', new Date(now.getTime() + 24 * HOUR_MS).toISOString()),
+    // …y los bloques que caen en la ventana de último minuto (faltan entre 2 y 12 h).
+    supabase
+      .from('time_blocks')
+      .select('id, start_time, current_count, max_capacity')
+      .eq('is_active', true)
+      .gte('start_time', new Date(now.getTime() + LAST_MINUTE_MIN_HOURS * HOUR_MS).toISOString())
+      .lt('start_time', new Date(now.getTime() + REGULAR_MIN_HOURS * HOUR_MS).toISOString())
+      .order('start_time'),
   ])
 
   const profile = profileRes.data
@@ -49,6 +74,17 @@ export default async function DashboardPage() {
   const nextBookingData = nextBookingRes.data
   const monthlyCount = monthlyBookingsRes.data?.length ?? 0
   const showRulesAcceptance = !rulesRes.error && needsRulesAcceptance(rulesRes.data?.rules_accepted_version)
+
+  // Banner: sin reserva hoy + suscripción vigente con clases + algún bloque de hoy por la regla B.
+  const hasBookingToday = (todayBookingsRes.data ?? []).some(b => {
+    const tb = Array.isArray(b.time_blocks) ? b.time_blocks[0] : b.time_blocks
+    return tb ? santiagoDay(new Date(tb.start_time)) === todayKey : false
+  })
+  const hasClasses = (subscription?.available ?? 0) > 0
+  const lastMinuteToday = hasBookingToday || !hasClasses || todayBookingsRes.error
+    ? []
+    : (lastMinuteRes.data ?? []).filter(b =>
+        santiagoDay(new Date(b.start_time)) === todayKey && getBookingWindow(b, now) === 'last_minute')
 
   const planName = subscription?.plan_name
   const firstName = profile?.full_name?.split(' ')[0] ?? 'Cliente'
@@ -132,6 +168,9 @@ export default async function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* ── Último minuto ─────────────────────────────────────── */}
+      {lastMinuteToday.length > 0 && <LastMinuteBanner blocks={lastMinuteToday} todayKey={todayKey} />}
 
       {/* ── Sin suscripción ───────────────────────────────────── */}
       {!subscription && (

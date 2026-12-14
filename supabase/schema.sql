@@ -595,23 +595,51 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'complete-past-bookings';
 SELECT cron.schedule('complete-past-bookings', '*/5 * * * *', 'SELECT complete_past_bookings()');
 
--- Función: reserva un cupo de forma atómica. Bloquea la fila del bloque (SELECT ... FOR UPDATE)
--- para serializar solicitudes concurrentes sobre el mismo horario, valida el cupo con el dato
--- ya bloqueado (no un snapshot leído antes) y crea el booking en la misma transacción. Así,
--- si dos clientes piden el último cupo al mismo tiempo, el segundo espera a que el primero
--- termine y ve el current_count ya actualizado (por el trigger de arriba) antes de decidir.
--- Devuelve el id de la reserva creada; lanza excepción (con SQLSTATE propio) si no hay cupo,
--- el bloque no existe/está inactivo, o el cliente ya tiene una reserva para ese horario.
+-- Reserva de un cupo (migración 2026-12-10_01_last_minute_bookings.sql). booking_window() es la regla:
+-- 12 h o más con cupo, o último minuto (2–12 h con el bloque ni vacío ni lleno). book_time_block()
+-- bloquea la fila del bloque (SELECT ... FOR UPDATE) para serializar solicitudes concurrentes, aplica
+-- la regla con el dato ya bloqueado y crea el booking en la misma transacción. Si dos clientes piden
+-- el último cupo al mismo tiempo, el segundo espera y ve el current_count ya actualizado (trigger de
+-- arriba). Devuelve el id de la reserva; errores: P0001 no existe/inactivo, P0002 lleno, VGB01 ya
+-- empezó, VGB02 faltan menos de 2 h, VGB03 menos de 12 h con bloque vacío, 23505 ya tiene reserva.
+-- Regla de reserva
+-- Devuelve: regular | last_minute | started | too_soon | empty | full
+CREATE OR REPLACE FUNCTION public.booking_window(
+  p_start_time    timestamptz,
+  p_current_count int,
+  p_max_capacity  int,
+  p_now           timestamptz DEFAULT now()
+)
+RETURNS text AS $$
+  SELECT CASE
+    WHEN p_start_time <= p_now                         THEN 'started'
+    WHEN p_current_count >= p_max_capacity             THEN 'full'
+    WHEN p_start_time - p_now >= interval '12 hours'   THEN 'regular'
+    WHEN p_start_time - p_now <  interval '2 hours'    THEN 'too_soon'
+    WHEN p_current_count < 1                           THEN 'empty'
+    ELSE 'last_minute'
+  END;
+$$ LANGUAGE sql STABLE SET search_path = public;
+
+-- Reserva atómica
 CREATE OR REPLACE FUNCTION public.book_time_block(p_time_block_id uuid)
 RETURNS uuid AS $$
 DECLARE
+  v_uid           uuid := auth.uid();
+  v_start_time    timestamptz;
   v_current_count int;
   v_max_capacity  int;
   v_is_active     boolean;
+  v_window        text;
   v_booking_id    uuid;
 BEGIN
-  SELECT current_count, max_capacity, is_active
-  INTO v_current_count, v_max_capacity, v_is_active
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'No autenticado' USING ERRCODE = '42501';
+  END IF;
+
+  -- Bloquea la fila: las reservas concurrentes del mismo bloque esperan acá.
+  SELECT start_time, current_count, max_capacity, is_active
+  INTO v_start_time, v_current_count, v_max_capacity, v_is_active
   FROM public.time_blocks
   WHERE id = p_time_block_id
   FOR UPDATE;
@@ -620,15 +648,25 @@ BEGIN
     RAISE EXCEPTION 'Bloque no encontrado o inactivo' USING ERRCODE = 'P0001';
   END IF;
 
-  IF v_current_count >= v_max_capacity THEN
+  -- clock_timestamp(): la hora real después de esperar el bloqueo, no la del inicio de la transacción.
+  v_window := public.booking_window(v_start_time, v_current_count, v_max_capacity, clock_timestamp());
+
+  IF v_window = 'started' THEN
+    RAISE EXCEPTION 'La clase ya comenzó' USING ERRCODE = 'VGB01';
+  ELSIF v_window = 'too_soon' THEN
+    RAISE EXCEPTION 'Las reservas cierran 2 horas antes de la clase' USING ERRCODE = 'VGB02';
+  ELSIF v_window = 'empty' THEN
+    RAISE EXCEPTION 'Con menos de 12 horas solo se reserva en bloques que ya tienen alumnos' USING ERRCODE = 'VGB03';
+  ELSIF v_window = 'full' THEN
     RAISE EXCEPTION 'Este bloque ya no tiene cupos disponibles' USING ERRCODE = 'P0002';
   END IF;
+  -- Acá v_window es 'regular' o 'last_minute'.
 
   -- Reagendar: reactivar la reserva cancelada/rechazada del mismo cliente y bloque.
   PERFORM set_config('app.rebooking', 'on', true);
   UPDATE public.bookings
   SET status = 'approved', notified_at = now(), reminder_sent = false, rejection_reason = NULL
-  WHERE client_id = auth.uid()
+  WHERE client_id = v_uid
     AND time_block_id = p_time_block_id
     AND status IN ('cancelled', 'rejected')
   RETURNING id INTO v_booking_id;
@@ -639,12 +677,15 @@ BEGIN
   END IF;
 
   INSERT INTO public.bookings (client_id, time_block_id, status, notified_at)
-  VALUES (auth.uid(), p_time_block_id, 'approved', now())
+  VALUES (v_uid, p_time_block_id, 'approved', now())
   RETURNING id INTO v_booking_id;
 
   RETURN v_booking_id;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
+
+REVOKE ALL ON FUNCTION public.book_time_block(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.book_time_block(uuid) TO authenticated;
 
 
 -- ─────────────────────────────────────────
@@ -818,7 +859,8 @@ CREATE POLICY "Admin gestiona bloques"       ON public.time_blocks FOR ALL USING
 -- BOOKINGS
 CREATE POLICY "Admin gestiona reservas"      ON public.bookings FOR ALL USING (is_admin());
 CREATE POLICY "Cliente lee sus reservas"     ON public.bookings FOR SELECT USING (client_id = auth.uid());
-CREATE POLICY "Cliente crea sus reservas"    ON public.bookings FOR INSERT WITH CHECK (client_id = auth.uid());
+-- Sin política INSERT para clientes: reservan solo vía book_time_block (SECURITY DEFINER), que aplica
+-- la regla de anticipación y cupo. "Cliente crea sus reservas" se borró en 2026-12-10_01.
 CREATE POLICY "Cliente cancela sus reservas" ON public.bookings FOR UPDATE
   USING (client_id = auth.uid())
   WITH CHECK (status = 'cancelled');

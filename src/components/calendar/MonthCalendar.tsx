@@ -2,13 +2,16 @@
 
 import { useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
-import { ChevronLeft, ChevronRight, X, Loader2, CalendarDays } from 'lucide-react'
+import { ChevronLeft, ChevronRight, X, Loader2, CalendarDays, Flame } from 'lucide-react'
 import { requestBooking, cancelBooking } from '@/app/calendar/actions'
 import type { TimeBlock, Booking } from '@/types/database'
 import { useEscapeKey } from '@/lib/use-escape-key'
+import {
+  getBookingWindow, isBookable, CANCEL_CUTOFF_HOURS, LAST_MINUTE_LABEL, LAST_MINUTE_NOTICE, spotsLabel,
+} from '@/lib/booking-rules'
 
 type BlockStatus =
-  | 'available' | 'full' | 'past' | 'too-soon'
+  | 'available' | 'last-minute' | 'full' | 'past' | 'too-soon'
   | 'my-pending' | 'my-approved' | 'my-rejected'
 
 interface Props {
@@ -18,10 +21,11 @@ interface Props {
   todayKey: string // YYYY-MM-DD
   serverNow: string
   classesRemaining: number
+  initialDay?: string | null   // YYYY-MM-DD, p. ej. desde el banner del dashboard
+  initialBlockId?: string | null // abre el modal de ese bloque si se puede reservar
 }
 
 const NO_CLASSES_MSG = 'No tienes clases disponibles en tu plan actual. Contáctanos para renovar.'
-const CANCEL_CUTOFF_HOURS = 4
 const LATE_CANCEL_CONFIRM = 'Cancelando ahora se descuenta la clase. ¿Quieres cancelar de todas formas?'
 const STARTED_MSG = 'La clase ya comenzó'
 
@@ -73,11 +77,13 @@ function getBlockStatus(
   if (bk?.status === 'pending') return 'my-pending'
   if (bk?.status === 'approved') return 'my-approved'
   if (bk?.status === 'rejected') return 'my-rejected'
-  const start = new Date(block.start_time)
-  if (start <= now) return 'past'
-  if ((start.getTime() - now.getTime()) / 3_600_000 < 12) return 'too-soon'
-  if (block.current_count >= block.max_capacity) return 'full'
-  return 'available'
+  switch (getBookingWindow(block, now)) {
+    case 'regular':     return 'available'
+    case 'last_minute': return 'last-minute'
+    case 'started':     return 'past'
+    case 'full':        return 'full'
+    default:            return 'too-soon' // menos de 2 h, o menos de 12 h con el bloque vacío
+  }
 }
 
 function getDayDot(
@@ -91,29 +97,34 @@ function getDayDot(
     const bk = bookingMap.get(block.id)
     if (bk?.status === 'approved') return 'approved'
     if (bk?.status === 'pending') hasPending = true
-    if (!bk) {
-      const start = new Date(block.start_time)
-      const hrs = (start.getTime() - now.getTime()) / 3_600_000
-      if (start > now && hrs >= 12 && block.current_count < block.max_capacity) hasAvailable = true
-    }
+    if (!bk && isBookable(getBookingWindow(block, now))) hasAvailable = true
   }
   if (hasPending) return 'pending'
   if (hasAvailable) return 'available'
   return null
 }
 
-export default function MonthCalendar({ timeBlocks, myBookings, month, todayKey, serverNow, classesRemaining }: Props) {
+export default function MonthCalendar({
+  timeBlocks, myBookings, month, todayKey, serverNow, classesRemaining, initialDay, initialBlockId,
+}: Props) {
   const router = useRouter()
   const [navPending, startNav] = useTransition()
-  const defaultDay = todayKey.startsWith(month) ? todayKey : null
-  const [selectedDay, setSelectedDay] = useState<string | null>(defaultDay)
-  const [selectedBlock, setSelectedBlock] = useState<TimeBlock | null>(null)
-  const [loadingId, setLoadingId] = useState<string | null>(null)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const canBook = classesRemaining > 0
-
   const now = new Date(serverNow)
   const bookingMap = new Map(myBookings.map(b => [b.time_block_id, b]))
+
+  const defaultDay = initialDay?.startsWith(month) ? initialDay : todayKey.startsWith(month) ? todayKey : null
+  const [selectedDay, setSelectedDay] = useState<string | null>(defaultDay)
+  // Llegando desde el banner (?block=), abre directo la confirmación si ese bloque sigue reservable.
+  const [selectedBlock, setSelectedBlock] = useState<TimeBlock | null>(() => {
+    if (!initialBlockId || !canBook) return null
+    const b = timeBlocks.find(tb => tb.id === initialBlockId)
+    if (!b) return null
+    const st = getBlockStatus(b, bookingMap, now)
+    return st === 'available' || st === 'last-minute' ? b : null
+  })
+  const [loadingId, setLoadingId] = useState<string | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [year, monthNum] = month.split('-').map(Number)
   const monthIndex = monthNum - 1
   const cells = buildGrid(year, monthIndex)
@@ -323,7 +334,7 @@ export default function MonthCalendar({ timeBlocks, myBookings, month, todayKey,
                     canBook={canBook}
                     canCancel={canCancel}
                     isLateCancel={isLateCancel}
-                    onBook={() => setSelectedBlock(block)}
+                    onBook={() => { setErrorMsg(null); setSelectedBlock(block) }}
                     onCancel={myBk ? () => handleCancel(myBk.id, block.start_time) : undefined}
                   />
                 )
@@ -337,6 +348,7 @@ export default function MonthCalendar({ timeBlocks, myBookings, month, todayKey,
       {selectedBlock && (
         <BookingModal
           block={selectedBlock}
+          isLastMinute={getBlockStatus(selectedBlock, bookingMap, now) === 'last-minute'}
           isLoading={loadingId === selectedBlock.id}
           onConfirm={() => handleBook(selectedBlock)}
           onClose={() => setSelectedBlock(null)}
@@ -356,6 +368,7 @@ const SLOT_STYLE: Record<BlockStatus, {
   label: string
 }> = {
   available:    { border: 'border-l-brand',    bg: 'bg-white',       badge: 'bg-green-50 text-green-700',  badgeText: 'Disponible',     label: '' },
+  'last-minute':{ border: 'border-l-orange-500',bg: 'bg-orange-50/40',badge: 'bg-orange-100 text-orange-700',badgeText: LAST_MINUTE_LABEL, label: '' },
   full:         { border: 'border-l-gray-200', bg: 'bg-gray-50',     badge: 'bg-gray-100 text-gray-400',   badgeText: 'Sin cupos',      label: '' },
   past:         { border: 'border-l-gray-200', bg: 'bg-gray-50',     badge: 'bg-gray-100 text-gray-400',   badgeText: 'Pasado',         label: '' },
   'too-soon':   { border: 'border-l-gray-200', bg: 'bg-gray-50',     badge: 'bg-gray-100 text-gray-400',   badgeText: 'Muy pronto',     label: '' },
@@ -387,15 +400,20 @@ function SlotCard({
           <span className="text-gray-400 font-normal mx-1">—</span>
           {fmtTime(block.end_time)}
         </p>
-        <div className="flex items-center gap-2 mt-1">
+        <div className="flex flex-wrap items-center gap-2 mt-1">
           <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${s.badge}`}>
             {status === 'available' ? `${spots} ${spots === 1 ? 'lugar' : 'lugares'}` : s.badgeText}
           </span>
+          {status === 'last-minute' && (
+            <span className="text-[11px] font-semibold text-orange-700">
+              {spots === 1 ? 'Queda 1 cupo' : `Quedan ${spotsLabel(spots)}`}
+            </span>
+          )}
         </div>
       </div>
 
       <div className="shrink-0">
-        {status === 'available' && (
+        {(status === 'available' || status === 'last-minute') && (
           <button
             onClick={onBook}
             disabled={isLoading || !canBook}
@@ -423,9 +441,10 @@ function SlotCard({
 // ─── BookingModal ──────────────────────────────────────────────────────────────
 
 function BookingModal({
-  block, isLoading, onConfirm, onClose,
+  block, isLastMinute, isLoading, onConfirm, onClose,
 }: {
   block: TimeBlock
+  isLastMinute: boolean
   isLoading: boolean
   onConfirm: () => void
   onClose: () => void
@@ -454,6 +473,13 @@ function BookingModal({
         <p className="text-base font-bold text-gray-900 mt-0.5">
           {fmtTime(block.start_time)} – {fmtTime(block.end_time)}
         </p>
+
+        {isLastMinute && (
+          <div className="flex items-start gap-2 bg-orange-50 border border-orange-200 rounded-xl px-3 py-2.5 mt-4">
+            <Flame size={16} className="text-orange-500 shrink-0 mt-0.5" />
+            <p className="text-xs text-orange-800 leading-relaxed">{LAST_MINUTE_NOTICE}</p>
+          </div>
+        )}
 
         <p className="text-xs text-gray-400 mt-4 mb-6 leading-relaxed">
           La clase se descuenta de tu plan una vez dictada. Recibirás una notificación de confirmación.

@@ -3,6 +3,7 @@
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { sendBookingWebhook, formatBlockTime } from '@/lib/webhooks'
+import { getBookingWindow, isBookable, BOOKING_WINDOW_ERRORS } from '@/lib/booking-rules'
 
 export async function requestBooking(timeBlockId: string) {
   const supabase = await createClient()
@@ -33,13 +34,11 @@ export async function requestBooking(timeBlockId: string) {
 
   if (!block) return { error: 'Bloque no encontrado o inactivo' }
 
-  const hoursUntil = (new Date(block.start_time).getTime() - Date.now()) / (1000 * 60 * 60)
-  if (hoursUntil < 12) return { error: 'Debes reservar con al menos 12 horas de anticipación' }
-
-  // Chequeo rápido para feedback inmediato en la UI (no atómico, es solo un snapshot).
-  // La validación real e infranqueable ocurre dentro de book_time_block más abajo, que
-  // bloquea la fila del bloque y verifica el cupo en la misma transacción del INSERT.
-  if (block.current_count >= block.max_capacity) return { error: 'Este bloque ya no tiene cupos disponibles' }
+  // Chequeo rápido para feedback inmediato (no atómico, es solo un snapshot): 12 h o más, o
+  // último minuto (2–12 h con el bloque ni vacío ni lleno). La validación real ocurre dentro de
+  // book_time_block, que bloquea la fila del bloque y aplica la misma regla en la transacción del INSERT.
+  const bookingWindow = getBookingWindow(block, new Date())
+  if (!isBookable(bookingWindow)) return { error: BOOKING_WINDOW_ERRORS[bookingWindow] }
 
   // Sin clases disponibles, no se puede reservar. El saldo se deriva (plan + ajustes - usadas:
   // completed, no_show y cancelaciones tardías), no se descuenta al reservar; `available` ya es 0
@@ -53,8 +52,11 @@ export async function requestBooking(timeBlockId: string) {
 
   if (bookError) {
     if (bookError.code === '23505') return { error: 'Ya tienes una reserva para este horario' }
-    if (bookError.code === 'P0002') return { error: 'Este bloque ya no tiene cupos disponibles' }
+    if (bookError.code === 'P0002') return { error: BOOKING_WINDOW_ERRORS.full }
     if (bookError.code === 'P0001') return { error: 'Bloque no encontrado o inactivo' }
+    if (bookError.code === 'VGB01') return { error: BOOKING_WINDOW_ERRORS.started }
+    if (bookError.code === 'VGB02') return { error: BOOKING_WINDOW_ERRORS.too_soon }
+    if (bookError.code === 'VGB03') return { error: BOOKING_WINDOW_ERRORS.empty }
     return { error: 'Error al crear la reserva. Intenta nuevamente.' }
   }
 
